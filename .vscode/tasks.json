@@ -1,0 +1,15 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Exécuter le TD règles d'association",
+			"type": "shell",
+			"command": "python",
+			"args": [
+				"assocrules.py"
+			],
+			"isBackground": false,
+			"group": "test"
+		}
+	]
+}
