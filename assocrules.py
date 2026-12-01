@@ -115,8 +115,9 @@ def _generate_candidates(
             if len(previous | singleton) == k
         )
     else:
-        previous_set = set(previous_frequent)
         # Apriori join: only itemsets with the same first k-2 items can join.
+        # Keep the joined candidates until the main loop, so pruned ones are
+        # visible as N in verbose output (for example b,c,e in Dataset A).
         groups: dict[tuple[str, ...], list[Itemset]] = {}
         for itemset in previous_frequent:
             groups.setdefault(_itemset_key(itemset)[:-1], []).append(itemset)
@@ -124,10 +125,6 @@ def _generate_candidates(
             left | right
             for group in groups.values()
             for left, right in combinations(group, 2)
-            if all(
-                frozenset(subset) in previous_set
-                for subset in combinations(left | right, k - 1)
-            )
         )
 
     return sorted(set(candidates), key=_itemset_key)
@@ -270,12 +267,17 @@ def benchmark(
     database = generate_transactions(max(transaction_counts), n_items, width_range, seed)
     for count in transaction_counts:
         transactions = database[:count]
+        reference = None
         for method in METHODS:
             timings = []
             for _ in range(runs):
                 started = time.time()
-                FrequentItemsetGeneration(transactions, minsup, method, verbose=False)
+                found = set(FrequentItemsetGeneration(transactions, minsup, method, verbose=False))
                 timings.append(time.time() - started)
+                if reference is None:
+                    reference = found
+                elif found != reference:
+                    raise AssertionError(f"{method} differs from {BRUTE_FORCE} for {count} transactions")
             results[method].append(sum(timings) / len(timings))
     return results
 
@@ -401,16 +403,31 @@ def make_benchmark_figures(
                     "width_range": (6, 9), "minsup": 0.30,
                     "times_seconds": first}, indent=2), encoding="utf-8")
 
-    # Figure 2: more items and a lower support threshold, making the
-    # brute-force candidate space grow substantially faster.
+    # Figure 2: keep the largest frequent itemset size constant so each
+    # point explores the same brute-force candidate levels.
     second_counts = (100, 200, 300)
+    second_support = 0.15
+    second_seed = 2026
     second = benchmark(
         second_counts,
         n_items=30,
         width_range=(15, 18),
-        minsup=0.14,
+        minsup=second_support,
         runs=runs,
+        seed=second_seed,
     )
+    second_database = generate_transactions(max(second_counts), 30, (15, 18), second_seed)
+    second_depths = [
+        max((len(itemset) for itemset in FrequentItemsetGeneration(
+            second_database[:count], second_support, FK1_FK1)), default=0)
+        for count in second_counts
+    ]
+    if len(set(second_depths)) != 1:
+        raise AssertionError("benchmark candidate depth changes between points")
+    brute_candidate_counts = [
+        sum(math.comb(30, size) for size in range(1, depth + 2))
+        for depth in second_depths
+    ]
     figure2 = output_path / "benchmark_bruteforce.png"
     _plot_benchmark(
         second_counts,
@@ -420,7 +437,9 @@ def make_benchmark_figures(
     )
     (output_path / "benchmark_bruteforce.json").write_text(
         json.dumps({"transactions": second_counts, "n_items": 30,
-                    "width_range": (15, 18), "minsup": 0.14,
+                    "width_range": (15, 18), "minsup": second_support,
+                    "max_frequent_itemset_size": second_depths,
+                    "bruteforce_candidate_count": brute_candidate_counts,
                     "times_seconds": second}, indent=2), encoding="utf-8")
     return figure1, figure2
 
