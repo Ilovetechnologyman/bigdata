@@ -17,11 +17,12 @@ import argparse
 import json
 import math
 import random
+import statistics
 import time
 from collections import Counter
 from itertools import chain, combinations
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Callable, Iterable, Sequence
 
 
 Transaction = Iterable[str]
@@ -247,38 +248,75 @@ def generate_transactions(
     ]
 
 
+def _scaled_databases(
+    transaction_counts: Sequence[int],
+    n_items: int,
+    width_range: tuple[int, int],
+    seed: int,
+) -> dict[int, list[list[str]]]:
+    """Repeat one base sample (exact proportions at multiples of its size)."""
+
+    if not transaction_counts or any(count <= 0 for count in transaction_counts):
+        raise ValueError("transaction_counts must contain positive integers")
+    base_size = min(transaction_counts)
+    base = generate_transactions(base_size, n_items, width_range, seed)
+    return {
+        count: base * (count // base_size) + base[:count % base_size]
+        for count in transaction_counts
+    }
+
+
+def _measure(
+    implementations: Sequence[tuple[str, Callable[[], set[Itemset]]]],
+    reference: set[Itemset],
+    runs: int,
+) -> dict[str, float]:
+    """Warm each implementation, then time interleaved runs by median."""
+
+    timings: dict[str, list[float]] = {name: [] for name, _ in implementations}
+    for name, implementation in implementations:
+        if implementation() != reference:
+            raise AssertionError(f"{name} returned different frequent itemsets")
+    for repetition in range(runs):
+        for offset in range(len(implementations)):
+            name, implementation = implementations[(repetition + offset) % len(implementations)]
+            started = time.perf_counter()
+            found = implementation()
+            timings[name].append(time.perf_counter() - started)
+            if found != reference:
+                raise AssertionError(f"{name} returned different frequent itemsets")
+    return {name: statistics.median(values) for name, values in timings.items()}
+
+
 def benchmark(
     transaction_counts: Sequence[int] = (250, 500, 750),
     n_items: int = 12,
     width_range: tuple[int, int] = (6, 9),
     minsup: float = 0.30,
-    runs: int = 3,
+    runs: int = 5,
     seed: int = 2026,
 ) -> dict[str, list[float]]:
     """Measure the three Apriori methods as the database size changes.
 
-    The same generated database is reused by all methods for each point, and
-    the reported time is the average of ``runs`` executions.
+    Each size repeats the same base transactions, preserving the candidate
+    search space. Times are medians after a warm-up at each size.
     """
 
     if runs <= 0:
         raise ValueError("runs must be positive")
     results = {method: [] for method in METHODS}
-    database = generate_transactions(max(transaction_counts), n_items, width_range, seed)
+    databases = _scaled_databases(transaction_counts, n_items, width_range, seed)
     for count in transaction_counts:
-        transactions = database[:count]
-        reference = None
+        transactions = databases[count]
+        reference = set(FrequentItemsetGeneration(transactions, minsup, BRUTE_FORCE))
+        implementations = [
+            (method, lambda method=method: set(FrequentItemsetGeneration(
+                transactions, minsup, method, verbose=False)))
+            for method in METHODS
+        ]
+        measured = _measure(implementations, reference, runs)
         for method in METHODS:
-            timings = []
-            for _ in range(runs):
-                started = time.time()
-                found = set(FrequentItemsetGeneration(transactions, minsup, method, verbose=False))
-                timings.append(time.time() - started)
-                if reference is None:
-                    reference = found
-                elif found != reference:
-                    raise AssertionError(f"{method} differs from {BRUTE_FORCE} for {count} transactions")
-            results[method].append(sum(timings) / len(timings))
+            results[method].append(measured[method])
     return results
 
 
@@ -309,11 +347,11 @@ def spark_itemsets(spark, transactions: Iterable[Transaction], minsup: float) ->
 
 
 def benchmark_libraries(
-    transaction_counts: Sequence[int] = (100, 300, 600),
+    transaction_counts: Sequence[int] = (10000, 30000, 60000),
     n_items: int = 12,
     width_range: tuple[int, int] = (6, 9),
     minsup: float = 0.30,
-    runs: int = 3,
+    runs: int = 5,
     seed: int = 2026,
     include_spark: bool = True,
 ) -> dict[str, list[float]]:
@@ -335,14 +373,20 @@ def benchmark_libraries(
     names = ["Mon implementation", "MLxtend"] + (["Spark"] if spark else [])
     results = {name: [] for name in names}
     try:
-        database = generate_transactions(max(transaction_counts), n_items, width_range, seed)
-        # Import and JVM warm-up must not distort the first measured point.
-        warmup = database[:min(20, len(database))]
+        databases = _scaled_databases(transaction_counts, n_items, width_range, seed)
+        # Prime imports and the JVM at the largest size before measuring.
+        warmup = databases[max(transaction_counts)]
         mlxtend_itemsets(warmup, minsup)
         if spark is not None:
             spark_itemsets(spark, warmup, minsup)
+        # Exercise every size before timing so the first plotted point does
+        # not inherit JVM code generation and Python import costs.
+        for rows in databases.values():
+            mlxtend_itemsets(rows, minsup)
+            if spark is not None:
+                spark_itemsets(spark, rows, minsup)
         for count in transaction_counts:
-            rows = database[:count]
+            rows = databases[count]
             reference = set(FrequentItemsetGeneration(rows, minsup, FK1_FK1))
             implementations = [
                 ("Mon implementation", lambda: set(FrequentItemsetGeneration(rows, minsup, FK1_FK1))),
@@ -350,15 +394,9 @@ def benchmark_libraries(
             ]
             if spark is not None:
                 implementations.append(("Spark", lambda: spark_itemsets(spark, rows, minsup)))
-            for name, implementation in implementations:
-                timings = []
-                for _ in range(runs):
-                    start = time.time()
-                    found = implementation()
-                    timings.append(time.time() - start)
-                    if found != reference:
-                        raise AssertionError(f"{name} differs from Apriori for {count} transactions")
-                results[name].append(sum(timings) / runs)
+            measured = _measure(implementations, reference, runs)
+            for name in names:
+                results[name].append(measured[name])
     finally:
         if spark is not None:
             spark.stop()
@@ -368,7 +406,7 @@ def benchmark_libraries(
 def make_benchmark_figures(
     output_dir: str | Path = "figures",
     transaction_counts: Sequence[int] = (250, 500, 750),
-    runs: int = 3,
+    runs: int = 5,
 ) -> tuple[Path, Path]:
     """Run two benchmarks and save the two figures required by exercise 2."""
 
@@ -401,11 +439,12 @@ def make_benchmark_figures(
     (output_path / "benchmark_methods.json").write_text(
         json.dumps({"transactions": transaction_counts, "n_items": 12,
                     "width_range": (6, 9), "minsup": 0.30,
+                    "runs": runs, "statistic": "median", "data": "repeated base sample",
                     "times_seconds": first}, indent=2), encoding="utf-8")
 
     # Figure 2: keep the largest frequent itemset size constant so each
     # point explores the same brute-force candidate levels.
-    second_counts = (100, 200, 300)
+    second_counts = (300, 600, 900)
     second_support = 0.15
     second_seed = 2026
     second = benchmark(
@@ -416,10 +455,10 @@ def make_benchmark_figures(
         runs=runs,
         seed=second_seed,
     )
-    second_database = generate_transactions(max(second_counts), 30, (15, 18), second_seed)
+    second_databases = _scaled_databases(second_counts, 30, (15, 18), second_seed)
     second_depths = [
         max((len(itemset) for itemset in FrequentItemsetGeneration(
-            second_database[:count], second_support, FK1_FK1)), default=0)
+            second_databases[count], second_support, FK1_FK1)), default=0)
         for count in second_counts
     ]
     if len(set(second_depths)) != 1:
@@ -438,6 +477,7 @@ def make_benchmark_figures(
     (output_path / "benchmark_bruteforce.json").write_text(
         json.dumps({"transactions": second_counts, "n_items": 30,
                     "width_range": (15, 18), "minsup": second_support,
+                    "runs": runs, "statistic": "median", "data": "repeated base sample",
                     "max_frequent_itemset_size": second_depths,
                     "bruteforce_candidate_count": brute_candidate_counts,
                     "times_seconds": second}, indent=2), encoding="utf-8")
@@ -459,7 +499,7 @@ def _plot_benchmark(
     for method in METHODS:
         plt.plot(x_values, results[method], marker="o", label=method)
     plt.xlabel("Number of transactions")
-    plt.ylabel("Average time (seconds)")
+    plt.ylabel("Median time (seconds)")
     plt.title(title)
     plt.grid(True, alpha=0.25)
     plt.legend()
@@ -578,17 +618,19 @@ def main() -> None:
         output = Path(args.output_dir)
         output.mkdir(parents=True, exist_ok=True)
         scenarios = (
-            ("small", (100, 300, 600), 12, (6, 9), 0.30),
+            ("small", (10000, 30000, 60000), 12, (6, 9), 0.30),
             ("larger", (1000, 3000, 6000), 30, (15, 18), 0.14),
         )
         for name, counts, n_items, width, support in scenarios:
             results = benchmark_libraries(counts, n_items, width, support,
                                           include_spark=not args.no_spark)
             plot_results(counts, results, output / f"libraries_{name}.png",
-                         f"Comparaison des bibliotheques - {name}")
+                         "Comparaison des bibliotheques - " +
+                         ("petit univers" if name == "small" else "grand univers"))
             (output / f"libraries_{name}.json").write_text(
                 json.dumps({"transactions": counts, "n_items": n_items,
                             "width_range": width, "minsup": support,
+                            "runs": 5, "statistic": "median", "data": "repeated base sample",
                             "times_seconds": results}, indent=2), encoding="utf-8")
             print(name, results)
 
