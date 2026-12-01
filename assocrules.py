@@ -266,12 +266,37 @@ def _scaled_databases(
     }
 
 
+def _regenerated_databases(
+    transaction_counts: Sequence[int],
+    n_items: int,
+    width_range: tuple[int, int],
+    seed: int,
+    run_index: int,
+) -> dict[int, list[list[str]]]:
+    """Generate an independent database for every size and repetition."""
+
+    if not transaction_counts or any(count <= 0 for count in transaction_counts):
+        raise ValueError("transaction_counts must contain positive integers")
+    # Use a distinct deterministic seed for every (run, size) pair while
+    # keeping all implementations on the same generated database.
+    run_offset = run_index * len(transaction_counts)
+    return {
+        count: generate_transactions(
+            count,
+            n_items,
+            width_range,
+            seed + run_offset + offset,
+        )
+        for offset, count in enumerate(transaction_counts)
+    }
+
+
 def _measure(
     implementations: Sequence[tuple[str, Callable[[], set[Itemset]]]],
     reference: set[Itemset],
     runs: int,
 ) -> dict[str, float]:
-    """Warm each implementation, then time interleaved runs by median."""
+    """Warm each implementation, then time interleaved runs by mean."""
 
     timings: dict[str, list[float]] = {name: [] for name, _ in implementations}
     for name, implementation in implementations:
@@ -285,7 +310,7 @@ def _measure(
             timings[name].append(time.perf_counter() - started)
             if found != reference:
                 raise AssertionError(f"{name} returned different frequent itemsets")
-    return {name: statistics.median(values) for name, values in timings.items()}
+    return {name: statistics.fmean(values) for name, values in timings.items()}
 
 
 def benchmark(
@@ -293,31 +318,41 @@ def benchmark(
     n_items: int = 12,
     width_range: tuple[int, int] = (6, 9),
     minsup: float = 0.30,
-    runs: int = 5,
+    runs: int = 200,
     seed: int = 2026,
 ) -> dict[str, list[float]]:
     """Measure the three Apriori methods as the database size changes.
 
-    Each size repeats the same base transactions, preserving the candidate
-    search space. Times are medians after a warm-up at each size.
+    Each repetition regenerates every database size from a distinct seed.
+    Methods use the same generated database within a repetition, and the
+    returned values are the means over all repetitions.
     """
 
     if runs <= 0:
         raise ValueError("runs must be positive")
-    results = {method: [] for method in METHODS}
-    databases = _scaled_databases(transaction_counts, n_items, width_range, seed)
-    for count in transaction_counts:
-        transactions = databases[count]
-        reference = set(FrequentItemsetGeneration(transactions, minsup, BRUTE_FORCE))
-        implementations = [
-            (method, lambda method=method: set(FrequentItemsetGeneration(
-                transactions, minsup, method, verbose=False)))
-            for method in METHODS
-        ]
-        measured = _measure(implementations, reference, runs)
-        for method in METHODS:
-            results[method].append(measured[method])
-    return results
+    timings = {method: [[] for _ in transaction_counts] for method in METHODS}
+    for run_index in range(runs):
+        databases = _regenerated_databases(
+            transaction_counts, n_items, width_range, seed, run_index
+        )
+        for point_index, count in enumerate(transaction_counts):
+            transactions = databases[count]
+            reference = set(FrequentItemsetGeneration(
+                transactions, minsup, BRUTE_FORCE
+            ))
+            implementations = [
+                (method, lambda method=method: set(FrequentItemsetGeneration(
+                    transactions, minsup, method, verbose=False)))
+                for method in METHODS
+            ]
+            measured = _measure(implementations, reference, 1)
+            for method in METHODS:
+                timings[method][point_index].append(measured[method])
+
+    return {
+        method: [statistics.fmean(values) for values in values_by_size]
+        for method, values_by_size in timings.items()
+    }
 
 
 def mlxtend_itemsets(transactions: Iterable[Transaction], minsup: float) -> set[Itemset]:
@@ -351,14 +386,17 @@ def benchmark_libraries(
     n_items: int = 12,
     width_range: tuple[int, int] = (6, 9),
     minsup: float = 0.30,
-    runs: int = 5,
+    runs: int = 20,
     seed: int = 2026,
     include_spark: bool = True,
 ) -> dict[str, list[float]]:
     """Compare equal inputs; Spark timing includes DataFrame creation and fit.
 
-    Spark session startup is excluded and the same session is reused. Each
-    library's result is checked against our Apriori result at every point.
+    Spark session startup is excluded and the same session is reused. A new
+    database is generated for every repetition and size; each library sees
+    the same database within a repetition. Returned values are means, and
+    every library's result is checked against our Apriori result at each
+    point.
     """
     if runs <= 0:
         raise ValueError("runs must be positive")
@@ -373,30 +411,41 @@ def benchmark_libraries(
     names = ["Mon implementation", "MLxtend"] + (["Spark"] if spark else [])
     results = {name: [] for name in names}
     try:
-        databases = _scaled_databases(transaction_counts, n_items, width_range, seed)
+        warmup_databases = _regenerated_databases(
+            transaction_counts, n_items, width_range, seed, run_index=-1
+        )
         # Prime imports and the JVM at the largest size before measuring.
-        warmup = databases[max(transaction_counts)]
+        warmup = warmup_databases[max(transaction_counts)]
         mlxtend_itemsets(warmup, minsup)
         if spark is not None:
             spark_itemsets(spark, warmup, minsup)
         # Exercise every size before timing so the first plotted point does
         # not inherit JVM code generation and Python import costs.
-        for rows in databases.values():
+        for rows in warmup_databases.values():
             mlxtend_itemsets(rows, minsup)
             if spark is not None:
                 spark_itemsets(spark, rows, minsup)
-        for count in transaction_counts:
-            rows = databases[count]
-            reference = set(FrequentItemsetGeneration(rows, minsup, FK1_FK1))
-            implementations = [
-                ("Mon implementation", lambda: set(FrequentItemsetGeneration(rows, minsup, FK1_FK1))),
-                ("MLxtend", lambda: mlxtend_itemsets(rows, minsup)),
-            ]
-            if spark is not None:
-                implementations.append(("Spark", lambda: spark_itemsets(spark, rows, minsup)))
-            measured = _measure(implementations, reference, runs)
-            for name in names:
-                results[name].append(measured[name])
+        timings = {name: [[] for _ in transaction_counts] for name in names}
+        for run_index in range(runs):
+            databases = _regenerated_databases(
+                transaction_counts, n_items, width_range, seed, run_index
+            )
+            for point_index, count in enumerate(transaction_counts):
+                rows = databases[count]
+                reference = set(FrequentItemsetGeneration(rows, minsup, FK1_FK1))
+                implementations = [
+                    ("Mon implementation", lambda: set(FrequentItemsetGeneration(rows, minsup, FK1_FK1))),
+                    ("MLxtend", lambda: mlxtend_itemsets(rows, minsup)),
+                ]
+                if spark is not None:
+                    implementations.append(("Spark", lambda: spark_itemsets(spark, rows, minsup)))
+                measured = _measure(implementations, reference, 1)
+                for name in names:
+                    timings[name][point_index].append(measured[name])
+        results = {
+            name: [statistics.fmean(values) for values in values_by_size]
+            for name, values_by_size in timings.items()
+        }
     finally:
         if spark is not None:
             spark.stop()
@@ -406,7 +455,7 @@ def benchmark_libraries(
 def make_benchmark_figures(
     output_dir: str | Path = "figures",
     transaction_counts: Sequence[int] = (250, 500, 750),
-    runs: int = 5,
+    runs: int = 200,
 ) -> tuple[Path, Path]:
     """Run two benchmarks and save the two figures required by exercise 2."""
 
@@ -439,11 +488,12 @@ def make_benchmark_figures(
     (output_path / "benchmark_methods.json").write_text(
         json.dumps({"transactions": transaction_counts, "n_items": 12,
                     "width_range": (6, 9), "minsup": 0.30,
-                    "runs": runs, "statistic": "median", "data": "repeated base sample",
+                    "runs": runs, "statistic": "mean",
+                    "data": "independently regenerated dataset per run",
                     "times_seconds": first}, indent=2), encoding="utf-8")
 
-    # Figure 2: keep the largest frequent itemset size constant so each
-    # point explores the same brute-force candidate levels.
+    # Figure 2: use a larger candidate space and record the representative
+    # candidate depth from the first generated database.
     second_counts = (300, 600, 900)
     second_support = 0.15
     second_seed = 2026
@@ -455,14 +505,14 @@ def make_benchmark_figures(
         runs=runs,
         seed=second_seed,
     )
-    second_databases = _scaled_databases(second_counts, 30, (15, 18), second_seed)
+    second_databases = _regenerated_databases(
+        second_counts, 30, (15, 18), second_seed, run_index=0
+    )
     second_depths = [
         max((len(itemset) for itemset in FrequentItemsetGeneration(
             second_databases[count], second_support, FK1_FK1)), default=0)
         for count in second_counts
     ]
-    if len(set(second_depths)) != 1:
-        raise AssertionError("benchmark candidate depth changes between points")
     brute_candidate_counts = [
         sum(math.comb(30, size) for size in range(1, depth + 2))
         for depth in second_depths
@@ -477,7 +527,8 @@ def make_benchmark_figures(
     (output_path / "benchmark_bruteforce.json").write_text(
         json.dumps({"transactions": second_counts, "n_items": 30,
                     "width_range": (15, 18), "minsup": second_support,
-                    "runs": runs, "statistic": "median", "data": "repeated base sample",
+                    "runs": runs, "statistic": "mean",
+                    "data": "independently regenerated dataset per run",
                     "max_frequent_itemset_size": second_depths,
                     "bruteforce_candidate_count": brute_candidate_counts,
                     "times_seconds": second}, indent=2), encoding="utf-8")
@@ -499,7 +550,7 @@ def _plot_benchmark(
     for method in METHODS:
         plt.plot(x_values, results[method], marker="o", label=method)
     plt.xlabel("Number of transactions")
-    plt.ylabel("Median time (seconds)")
+    plt.ylabel("Mean time (seconds)")
     plt.title(title)
     plt.grid(True, alpha=0.25)
     plt.legend()
@@ -621,8 +672,10 @@ def main() -> None:
             ("small", (10000, 30000, 60000), 12, (6, 9), 0.30),
             ("larger", (1000, 3000, 6000), 30, (15, 18), 0.14),
         )
+        library_runs = 20
         for name, counts, n_items, width, support in scenarios:
             results = benchmark_libraries(counts, n_items, width, support,
+                                          runs=library_runs,
                                           include_spark=not args.no_spark)
             plot_results(counts, results, output / f"libraries_{name}.png",
                          "Comparaison des bibliotheques - " +
@@ -630,7 +683,8 @@ def main() -> None:
             (output / f"libraries_{name}.json").write_text(
                 json.dumps({"transactions": counts, "n_items": n_items,
                             "width_range": width, "minsup": support,
-                            "runs": 5, "statistic": "median", "data": "repeated base sample",
+                            "runs": library_runs, "statistic": "mean",
+                            "data": "independently regenerated dataset per run",
                             "times_seconds": results}, indent=2), encoding="utf-8")
             print(name, results)
 

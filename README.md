@@ -1,37 +1,59 @@
 # TD - Regles d'association
 
-Le TD comprend trois strategies de generation d'itemsets frequents avec Apriori, un generateur de transactions et des benchmarks avec MLxtend et Spark MLlib. Les resultats et leur interpretation figurent dans [compte_rendu.md](compte_rendu.md) et dans le PDF genere a partir de ce fichier.
+Ce dossier contient le programme Apriori, ses benchmarks, les quatre figures et
+le rapport en Markdown et en PDF.
 
-## Execution sous Unix
+## Installation sous Linux
 
-Utiliser Python 3.11 ou plus recent. Le script selectionne le moteur graphique
-`Agg` pour enregistrer les figures, y compris sur un serveur sans ecran.
+Il faut Python 3.11 ou plus recent avec `venv` et `pip`. Pour les benchmarks
+Spark, il faut aussi Java 17 ou plus recent. Sous Debian ou Ubuntu, les paquets
+systeme utiles sont :
 
 ```bash
-python3 assocrules.py --demo
+sudo apt update
+sudo apt install unzip python3 python3-venv python3-pip openjdk-17-jre
+python3 --version
+java -version
+```
+
+Si `python3 --version` affiche une version inferieure a 3.11, installer une
+version plus recente et utiliser son executable a la place de `python3` dans
+les commandes suivantes.
+
+Extraire l'archive puis installer les dependances dans un environnement virtuel :
+
+```bash
+unzip TD-regles-association-linux.zip
+cd TD-regles-association
 python3 -m venv .venv
-. .venv/bin/activate
-python3 -m pip install -r requirements.txt
-python3 assocrules.py --benchmark
-python3 assocrules.py --compare-libraries
-python3 render_report.py
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
 ```
 
-## Generer les quatre figures sous Windows (PowerShell)
+## Execution
 
-Depuis le dossier du projet, avec l'environnement `.venv` deja installe :
-
-```powershell
-$env:MPLBACKEND = 'Agg'
-$env:MPLCONFIGDIR = (Join-Path (Get-Location) '.mplconfig')
-.\.venv\Scripts\python.exe .\assocrules.py --benchmark --compare-libraries
+```bash
+python assocrules.py --demo
+python assocrules.py --benchmark
+python assocrules.py --compare-libraries
 ```
 
-`--benchmark` genere `benchmark_methods.png` et `benchmark_bruteforce.png`.
-`--compare-libraries` genere `libraries_small.png` et `libraries_larger.png`.
-Les quatre images sont placees dans `figures/`. La comparaison avec Spark peut
-prendre quelques minutes.
+`--demo` affiche les trois jeux de donnees de l'exercice. `--benchmark` genere
+les deux graphiques Apriori dans `figures/`. `--compare-libraries` genere les
+deux graphiques MLxtend/Spark et peut prendre plusieurs minutes. Si Java ou
+Spark ne sont pas disponibles, utiliser
+`python assocrules.py --compare-libraries --no-spark`.
 
-Java doit etre installe pour PySpark. `--compare-libraries --no-spark` evite cette dependance. Les figures et les mesures JSON sont enregistrees dans `figures/`. Le PDF est enregistre dans `output/pdf/`.
+Le [rapport PDF](output/pdf/compte_rendu.pdf) est deja fourni. Pour le
+regenerer apres avoir modifie le [rapport Markdown](compte_rendu.md) ou les
+figures :
 
-Les mesures de temps varient selon la machine. Les jeux synthetiques utilisent une graine fixe et les trois methodes sont comparees sur les memes transactions. Le programme verifie l'egalite des itemsets avant de conserver chaque mesure comparative.
+```bash
+python render_report.py
+```
+
+Les mesures de temps dependent de la machine. Les jeux synthetiques utilisent
+une graine fixe et le programme verifie que les methodes retrouvent les memes
+itemsets. Les mesures exactes de cette execution sont dans les fichiers JSON
+du dossier `figures/`.
